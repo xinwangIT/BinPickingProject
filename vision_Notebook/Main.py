@@ -15,22 +15,21 @@ from Dectection import (
     process_ply, save_poses_to_csv,
     run_full_pipeline,
 )
-
-
+from file_correction import correct_fold
+from cap_l515 import capture
+from Convertion_cord import pixel_to_robot
 # ------------------------------------------------------------
 # CONFIG (edit for your machine)
 # ------------------------------------------------------------
-CANDIDATE_BASES = [
-    Path("C:/Users/ITSum/Desktop/RealSenseD405/l515_callibration_25"),
-    Path("/Users/ITSum/Desktop/RealSenseD405/l515_callibration_25"),
-]
-base = next((p for p in CANDIDATE_BASES if p.exists()), CANDIDATE_BASES[0])
-print("base:", base, "| exists:", base.exists())
 
-model_dir    = base.parent / "BinPickingProject/vision_Notebook/runs/detect"
+base = Path("/Users/ITSum/Desktop/RealSenseD405/BinPickingProject/vision_Notebook/l515_callibration_25")
+
+model_dir    = base.parent / "runs/detect"
 yolo_weights = model_dir / "train2/weights/best.pt"
 sam_weights  = model_dir / "SAM/sam2.1_b.pt"
 rgb_path     = base / "rgb_0000.png"
+Depth_path = base / "depth_0000.npy"
+data_path = base 
 
 TOP_K = 1
 EPS, MIN_POINTS, RANSAC_THRESH = 0.015, 80, 0.01   # MIN_POINTS: 20 -> 80
@@ -62,6 +61,12 @@ def run_one_liner():
         cols = [c for c in ["cluster", "det_idx", "det_px_dist",
                             "center_u", "center_v"] if c in df.columns]
         print(df[cols].to_string(index=False))
+        center_u = df["center_u"].iloc[0]
+        center_v = df["center_v"].iloc[0]
+        scale_z = df['pz'].iloc[0]
+        x, y= pixel_to_robot(center_u, center_v)
+
+        print(f"{x}, {y}")
     else:
         print("\n[Warning] No confident pixel-center matches were found.")
 
@@ -69,4 +74,6 @@ def run_one_liner():
 
 
 if __name__ == "__main__":
+    correct_fold(data_path)
+    capture()
     run_one_liner()
