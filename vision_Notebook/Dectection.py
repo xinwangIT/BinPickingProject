@@ -1,12 +1,13 @@
 """
-bin_picking_pipeline.py
+detection.py
 
 Modular functions for:
   - YOLO detection + SAM segmentation
   - Depth masking + back-projection to point cloud
   - DBSCAN clustering + RANSAC cylinder pose fitting
+  - Live detection visualization (cv2 windows)
 
-Import these from main.py (see main.py for usage).
+Import these from main.py (see run_full_pipeline for a one-call entry point).
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ class CameraIntrinsics:
     fy: float
     cx: float
     cy: float
-    unit_scale: float = 0.001   # depth units -> meters (0.001 for mm)
+    unit_scale: float = 0.00025   # depth units -> meters (0.001 for mm)
 
 
 # Defaults measured for your L515 — override if you re-calibrate
@@ -115,6 +116,181 @@ def segment_image(yolo_model, sam_model, image, top_k=1):
 
 
 # ============================================================
+# 2b. Confidence + depth based part selection
+# ============================================================
+def select_closest_confident(masks, centers, confs, depth,
+                             camera: CameraIntrinsics,
+                             conf_threshold=0.85,
+                             z_min=0.05, z_max=2.0,
+                             verbose=True):
+    """
+    Given per-detection masks / centers / confidences and the full depth
+    frame, pick the single detection that is:
+        (a) at or above ``conf_threshold`` confidence, and
+        (b) physically closest to the camera (smallest median Z inside
+            its mask).
+
+    Returns
+    -------
+    chosen_idx : int or None
+        Index into the input arrays of the chosen detection, or None
+        if nothing met the confidence threshold.
+    info : dict
+        Per-detection diagnostics: conf, n_masked_px, median_z.
+        Also sets info["fallback"] = True if the only confident
+        candidates had no valid depth and we fell back to
+        highest-confidence selection.
+    """
+    n = len(confs)
+    info = {
+        "conf": np.asarray(confs, dtype=float),
+        "n_px": np.zeros(n, dtype=int),
+        "median_z": np.full(n, np.inf),
+        "fallback": False,
+    }
+
+    if n == 0:
+        return None, info
+
+    for i in range(n):
+        m = masks[i] > 0
+        if m.shape != depth.shape:
+            m = cv2.resize(m.astype(np.uint8),
+                           (depth.shape[1], depth.shape[0]),
+                           interpolation=cv2.INTER_NEAREST) > 0
+        z = depth[m].astype(np.float32) * camera.unit_scale
+        valid = z[np.isfinite(z) & (z > z_min) & (z < z_max)]
+        info["n_px"][i] = int(valid.size)
+        if valid.size > 0:
+            info["median_z"][i] = float(np.median(valid))
+
+    # Confidence gate first.
+    candidates = np.where(info["conf"] >= conf_threshold)[0]
+
+    if verbose:
+        for i in range(n):
+            print(f"  [select] det {i}: conf={info['conf'][i]:.3f} "
+                  f"px={info['n_px'][i]:5d} "
+                  f"median_z={info['median_z'][i]:.3f} m")
+
+    if candidates.size == 0:
+        if verbose:
+            print(f"  [select] no detections >= {conf_threshold:.2f} "
+                  f"confidence — nothing to pick")
+        return None, info
+
+    # Among confident candidates, take the smallest median Z.
+    best = candidates[np.argmin(info["median_z"][candidates])]
+    if not np.isfinite(info["median_z"][best]):
+        if verbose:
+            print("  [select] confident candidates had no valid depth "
+                  "— falling back to highest-confidence detection")
+        info["fallback"] = True
+        best = candidates[np.argmax(info["conf"][candidates])]
+
+    if verbose:
+        print(f"  [select] CHOSEN det {best} "
+              f"(conf={info['conf'][best]:.3f}, "
+              f"median_z={info['median_z'][best]:.3f} m)")
+    return int(best), info
+
+
+def select_weighted_center(masks, centers, confs, depth, camera: CameraIntrinsics,
+                           conf_threshold=0.85, z_min=0.05, z_max=2.0,
+                           z_target=0.4,           # preferred working depth (m)
+                           z_tolerance=0.5,        # depth falloff scale
+                           conf_weight=0.25,
+                           center_weight=0.25,
+                           depth_weight=0.5,       # > center_weight
+                           img_shape=(1920, 1080), verbose=True):
+    """
+    Selects a part based on a blend of confidence, proximity to image center,
+    and depth validity/closeness to a target working distance.
+    Depth is given the highest weight by default.
+
+    NOTE: the three weights are renormalized to sum to 1 internally, so
+    only their ratios matter. depth_weight > center_weight yields a
+    depth-dominant score.
+    """
+    n = len(confs)
+    if n == 0:
+        return None, None
+
+    img_cx, img_cy = img_shape[1] / 2.0, img_shape[0] / 2.0
+    max_dist = np.sqrt(img_cx**2 + img_cy**2)
+
+    # Normalize weights so they sum to 1 (ratios matter, not absolutes)
+    wsum = conf_weight + center_weight + depth_weight
+    if wsum <= 0:
+        raise ValueError("weights must sum to a positive value")
+    conf_weight   /= wsum
+    center_weight /= wsum
+    depth_weight  /= wsum
+
+    best_idx = None
+    best_score = -1.0
+
+    info = {"conf": confs, "median_z": np.full(n, np.inf),
+            "score": np.zeros(n), "center_score": np.zeros(n),
+            "depth_score": np.zeros(n),
+            "weights": (conf_weight, center_weight, depth_weight)}
+
+    for i in range(n):
+        # 1. Depth validity
+        m = masks[i] > 0
+        if m.shape != depth.shape:
+            m = cv2.resize(m.astype(np.uint8),
+                           (depth.shape[1], depth.shape[0]),
+                           interpolation=cv2.INTER_NEAREST) > 0
+        z = depth[m].astype(np.float32) * camera.unit_scale
+        valid = z[np.isfinite(z) & (z > z_min) & (z < z_max)]
+
+        if valid.size == 0:
+            continue
+
+        med_z = float(np.median(valid))
+        info["median_z"][i] = med_z
+
+        # 2. Depth score: 1.0 at z_target, decaying with |z - z_target|.
+        depth_score = np.exp(-abs(med_z - z_target) / z_tolerance)
+        info["depth_score"][i] = depth_score
+
+        # 3. Center proximity score (1.0 = center, 0.0 = corner)
+        u, v = centers[i]
+        dist = np.sqrt((u - img_cx)**2 + (v - img_cy)**2)
+        center_score = 1.0 - (dist / max_dist)
+        info["center_score"][i] = center_score
+
+        # 4. Combined weighted score (depth dominant by default)
+        combined_score = (conf_weight   * confs[i] +
+                          center_weight * center_score +
+                          depth_weight  * depth_score)
+        info["score"][i] = combined_score
+
+        # 5. Hard confidence gate
+        if confs[i] >= conf_threshold:
+            if combined_score > best_score:
+                best_score = combined_score
+                best_idx = i
+
+        if verbose:
+            print(f"  [select] det {i}: conf={confs[i]:.3f} "
+                  f"z={med_z:.3f} z_score={depth_score:.3f} "
+                  f"dist={dist:.0f}px c_score={center_score:.3f} "
+                  f"score={combined_score:.3f}")
+
+    if best_idx is None:
+        if verbose:
+            print(f"  [select] no detections met confidence threshold ({conf_threshold})")
+        return None, info
+
+    if verbose:
+        print(f"  [select] CHOSEN det {best_idx} (score={best_score:.3f})")
+
+    return int(best_idx), info
+
+
+# ============================================================
 # 3. Depth I/O
 # ============================================================
 def find_depth_file(folder, exclude=("rgb", "color")):
@@ -166,7 +342,7 @@ def apply_mask_to_depth(mask, depth):
 
 
 def depth_to_points(depth_seg, camera: CameraIntrinsics,
-                    z_min=0.1, z_max=10.0):
+                    z_min=0.05, z_max=2.0):
     """Back-project a segmented depth map to (N,3) float64 points in meters."""
     fx, fy, cx, cy = camera.fx, camera.fy, camera.cx, camera.cy
     H, W = depth_seg.shape
@@ -209,18 +385,143 @@ def visualize_point_cloud(pcd, window_name="point cloud",
 
 
 # ============================================================
-# 5. One-shot: image + depth -> segmented PLY
+# 4b. Live detection visualization
+# ============================================================
+def visualize_detections(rgb, bboxes, centers, confs, masks=None,
+                         chosen_idx=None,
+                         window_name="detections",
+                         show_masks=True,
+                         save_path=None,
+                         wait_ms=1,
+                         box_color=(0, 200, 0),
+                         chosen_color=(0, 255, 0),
+                         rejected_color=(0, 0, 255),
+                         thickness=2):
+    """
+    Live overlay of YOLO detections (+ optional SAM masks) on the RGB frame.
+
+    Designed to be called inside the pipeline loop — cheap, non-blocking,
+    and safe to call with wait_ms=1 so the live view keeps updating while
+    the rest of the pipeline runs.
+    """
+    if rgb is None:
+        return None
+
+    H, W = rgb.shape[:2]
+    canvas = rgb.copy()
+    n = len(confs) if confs is not None else 0
+
+    # --- mask tint (only when masks are available) -------------------
+    if show_masks and masks is not None:
+        for i in range(min(n, len(masks))):
+            if masks[i] is None:
+                continue
+            m = masks[i] > 0
+            if m.shape != (H, W):
+                m = cv2.resize(m.astype(np.uint8), (W, H),
+                               interpolation=cv2.INTER_NEAREST) > 0
+            if i == chosen_idx:
+                tint = np.array(chosen_color, dtype=np.uint8)
+                alpha = 0.35
+            else:
+                tint = np.array(rejected_color, dtype=np.uint8)
+                alpha = 0.18
+            canvas[m] = (canvas[m].astype(np.float32) * (1 - alpha)
+                         + tint.astype(np.float32) * alpha).astype(np.uint8)
+
+    # --- bounding boxes + labels --------------------------------------
+    for i in range(n):
+        x1, y1, x2, y2 = map(int, bboxes[i][:4])
+        is_chosen = (i == chosen_idx)
+        color = chosen_color if is_chosen else box_color
+        thick = thickness + (1 if is_chosen else 0)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thick)
+
+        # center dot
+        cu, cv_ = int(round(centers[i][0])), int(round(centers[i][1]))
+        cv2.circle(canvas, (cu, cv_), 4, color, -1)
+        cv2.circle(canvas, (cu, cv_), 4, (255, 255, 255), 1)
+
+        # label with confidence + chosen marker
+        tag = f"#{i} {float(confs[i]):.2f}"
+        if is_chosen:
+            tag += "  <CHOSEN>"
+
+        # text backdrop for readability
+        (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX,
+                                      0.5, 1)
+        ty = max(y1 - 6, th + 4)
+        cv2.rectangle(canvas, (x1, ty - th - 4), (x1 + tw + 6, ty + 2),
+                      (0, 0, 0), -1)
+        cv2.putText(canvas, tag, (x1 + 3, ty - 3),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+
+    # --- HUD ---------------------------------------------------------
+    hud = f"detections={n}"
+    if chosen_idx is not None:
+        hud += f"  chosen=#{chosen_idx}"
+    cv2.rectangle(canvas, (0, 0), (260, 24), (0, 0, 0), -1)
+    cv2.putText(canvas, hud, (8, 17),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1,
+                cv2.LINE_AA)
+
+    if save_path:
+        cv2.imwrite(save_path, canvas)
+
+    try:
+        cv2.imshow(window_name, canvas)
+        cv2.waitKey(wait_ms)
+    except cv2.error:
+        pass  # headless
+
+    return canvas
+
+
+# ============================================================
+# 5. One-shot per-frame pipeline
 # ============================================================
 def process_frame(yolo_model, sam_model, image, depth, camera: CameraIntrinsics,
                   out_dir, name="frame", top_k=1,
-                  z_min=0.1, z_max=10.0,
-                  save_masks=True, save_ply=True, verbose=True):
+                  z_min=0.05, z_max=2.0,
+                  save_masks=True, save_ply=True, verbose=True,
+                  conf_threshold=None, pick_by=None,
+                  conf_weight=0.25, center_weight=0.25, depth_weight=0.5,
+                  z_target=0.4, z_tolerance=0.5,
+                  show_detections=False,
+                  detection_wait_ms=1,
+                  det_save_path=None):
     """
     End-to-end per-frame pipeline.
 
-    Returns a dict with:
-        top_masks, top_centers, top_confs, combined_mask,
-        depth_seg, points, pcd, ply_path (or None if save_ply=False)
+    Parameters
+    ----------
+    pick_by : str or None
+        None                 -> top_k by confidence
+        "closest"            -> keep the closest detection above conf
+        "weighted_center"    -> blend of conf + center + depth (depth dominant)
+        When pick_by is set, top_k is ignored (a single detection is kept).
+
+    conf_weight, center_weight, depth_weight : float
+        Weights for select_weighted_center (renormalized internally).
+        Only used when pick_by == "weighted_center".
+
+    z_target, z_tolerance : float
+        Preferred depth and falloff scale for the depth score.
+
+    show_detections : bool
+        If True, opens two live cv2 windows during processing:
+          - "detect[<name>] raw"    : YOLO boxes before SAM/selection
+          - "detect[<name>] chosen" : boxes + SAM mask tints, chosen = green
+        Safe to enable in a loop (wait_ms=detection_wait_ms so it
+        doesn't block). Silently no-ops on headless machines.
+
+    detection_wait_ms : int
+        cv2.waitKey delay for the live windows. 1 = non-blocking-ish.
+        0 = block until a key press (useful for single-frame inspection).
+
+    det_save_path : str | None
+        If given, saves the raw detection view here and the chosen view
+        to "<stem>_chosen<suffix>" alongside it.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -228,14 +529,93 @@ def process_frame(yolo_model, sam_model, image, depth, camera: CameraIntrinsics,
     if isinstance(depth, (str, Path)):
         depth = load_depth(depth, verbose=verbose)
 
-    top_masks, top_centers, top_confs, combined_mask = segment_image(
-        yolo_model, sam_model, image, top_k=top_k)
+    # --- detection + segmentation (all detections, not just top_k) ----
+    bboxes, centers, confs = detect_objects(yolo_model, image)
+    if len(bboxes) == 0:
+        raise RuntimeError("no YOLO detections — nothing to segment")
+
+    # LIVE: show raw YOLO boxes before SAM/selection
+    if show_detections:
+        visualize_detections(
+            image, bboxes, centers, confs,
+            masks=None, chosen_idx=None,
+            window_name=f"detect[{name}] raw",
+            show_masks=False,
+            save_path=det_save_path,
+            wait_ms=detection_wait_ms,
+        )
+
+    all_masks = segment_objects(sam_model, image, bboxes)
+
+    # --- pick which detection(s) to keep ------------------------------
+    selection_info = None
+    chosen = None
+
+    if pick_by in ("closest", "weighted_center") and top_k != 1:
+        if verbose:
+            print(f"[warn] top_k={top_k} ignored when pick_by={pick_by} "
+                  f"(a single detection is kept)")
+
+    if pick_by == "closest":
+        if conf_threshold is None:
+            conf_threshold = 0.85
+        chosen, selection_info = select_closest_confident(
+            all_masks, centers, confs, depth, camera,
+            conf_threshold=conf_threshold,
+            z_min=z_min, z_max=z_max,
+            verbose=verbose,
+        )
+        if chosen is None:
+            raise RuntimeError(f"no detection met conf>={conf_threshold:.2f}")
+        keep = np.array([chosen])
+
+    elif pick_by == "weighted_center":
+        if conf_threshold is None:
+            conf_threshold = 0.85
+        chosen, selection_info = select_weighted_center(
+            all_masks, centers, confs, depth, camera,
+            conf_threshold=conf_threshold, z_min=z_min, z_max=z_max,
+            z_target=z_target, z_tolerance=z_tolerance,
+            conf_weight=conf_weight,
+            center_weight=center_weight,
+            depth_weight=depth_weight,
+            img_shape=image.shape[:2], verbose=verbose,
+        )
+        if chosen is None:
+            raise RuntimeError(f"no detection met conf>={conf_threshold:.2f}")
+        keep = np.array([chosen])
+
+    else:
+        # original: top_k by confidence
+        keep = np.argsort(confs)[::-1][:top_k]
+        chosen = int(keep[0]) if len(keep) else None
+
+    # LIVE: show masks + chosen highlight
+    if show_detections:
+        chosen_save = None
+        if det_save_path:
+            p = Path(det_save_path)
+            chosen_save = str(p.with_name(f"{p.stem}_chosen{p.suffix}"))
+        visualize_detections(
+            image, bboxes, centers, confs,
+            masks=all_masks, chosen_idx=chosen,
+            window_name=f"detect[{name}] chosen",
+            show_masks=True,
+            save_path=chosen_save,
+            wait_ms=detection_wait_ms,
+        )
+
+    # --- build the kept subset ---------------------------------------
+    top_masks   = all_masks[keep]
+    top_centers = centers[keep]
+    top_confs   = confs[keep]
+    combined_mask = top_masks.max(axis=0) if top_masks.size else \
+        np.zeros(depth.shape[:2], dtype=np.uint8)
 
     if verbose:
-        print(f"[segment] kept {len(top_confs)} detections (top_k={top_k}) "
+        print(f"[segment] kept {len(top_confs)} detections "
+              f"(mode={pick_by or 'top_k'}) "
               f"conf={[f'{c:.3f}' for c in top_confs]}")
-        print(f"[segment] centers (u,v)="
-              f"{[tuple(np.round(c, 1)) for c in top_centers]}")
 
     if save_masks:
         np.save(out_dir / f"{name}_combined_mask.npy", combined_mask)
@@ -252,13 +632,19 @@ def process_frame(yolo_model, sam_model, image, depth, camera: CameraIntrinsics,
         raise RuntimeError("segmented depth is constant — wrong file or units?")
 
     pts = depth_to_points(depth_seg, camera, z_min=z_min, z_max=z_max)
-    if verbose and len(pts):
-        print(f"[backproj] {len(pts)} points | z range "
-              f"{pts[:,2].min():.3f}..{pts[:,2].max():.3f} m")
     if len(pts) == 0:
         raise RuntimeError("back-projection produced 0 points")
 
     pcd = points_to_pcd(pts, color_by_z=True)
+
+    # --- down-sample before saving ---
+    # 3mm voxel size reduces points massively while keeping shape
+    original_points = len(pcd.points)
+    pcd = pcd.voxel_down_sample(voxel_size=0.003)
+
+    if verbose:
+        print(f"[downsample] {original_points} -> {len(pcd.points)} points")
+
     ply_path = None
     if save_ply:
         ply_path = save_point_cloud(pcd, out_dir / f"{name}.ply")
@@ -275,6 +661,7 @@ def process_frame(yolo_model, sam_model, image, depth, camera: CameraIntrinsics,
         points=pts,
         pcd=pcd,
         ply_path=ply_path,
+        selection_info=selection_info,
     )
 
 
@@ -283,14 +670,9 @@ def process_frame(yolo_model, sam_model, image, depth, camera: CameraIntrinsics,
 # ============================================================
 def cluster_cloud(pcd, eps=0.015, min_points=80, voxel=0.003):
     """
-    Voxel-downsample, remove outliers, run DBSCAN. Returns (pcd, labels).
-
-    NOTE: min_points default raised from 20 -> 80. Small point blobs
-    (e.g. 65 points) were being clustered and then trivially "fit" as
-    cylinders with 100% inlier ratio. 80 is a much safer floor for
-    real objects at ~3 mm voxel resolution.
+    DBSCAN clustering. Voxel down-sampling is done in process_frame,
+    so we only apply statistical outlier removal here.
     """
-    pcd = pcd.voxel_down_sample(voxel)
     pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=2.0)
     labels = np.asarray(pcd.cluster_dbscan(eps=eps, min_points=min_points))
     return pcd, labels
@@ -298,8 +680,9 @@ def cluster_cloud(pcd, eps=0.015, min_points=80, voxel=0.003):
 
 def fit_cylinder_pose(pts, thresh=0.01, max_iter=1000,
                       min_pts=50, min_inliers=30,
-                      max_inlier_ratio=0.95,
-                      radius_min=0.005, radius_max=0.5):
+                      max_inlier_ratio=0.99,
+                      radius_min=0.005, radius_max=0.05,
+                      return_reason=False):
     """
     RANSAC-fit a cylinder to a cluster. Returns a pose dict or None.
 
@@ -309,37 +692,41 @@ def fit_cylinder_pose(pts, thresh=0.01, max_iter=1000,
       - near-100% inlier ratio on a non-trivial cloud (trivial fit)
 
     Set the guards to None to disable any individual check.
+
+    If return_reason=True, returns (pose_or_None, reason_str).
     """
+    def _fail(msg):
+        return (None, msg) if return_reason else None
+
     if len(pts) < min_pts:
-        return None
+        return _fail(f"too few points ({len(pts)} < {min_pts})")
 
     cyl = Cylinder()
     axis, center, radius, inliers = cyl.fit(pts, thresh=thresh,
                                             maxIteration=max_iter)
     if inliers is None or len(inliers) < min_inliers or radius <= 0:
-        return None
+        return _fail(f"RANSAC rejected (inliers={0 if inliers is None else len(inliers)}, "
+                     f"r={radius:.4f})")
 
     n_pts = int(len(pts))
     n_inl = int(len(inliers))
     inlier_ratio = n_inl / max(n_pts, 1)
 
     # --- sanity gates -------------------------------------------------
-    # 1. radius physically plausible for a bin-picking cylinder
     if radius_min is not None and radius < radius_min:
-        return None
+        return _fail(f"radius {radius:.4f} < radius_min {radius_min}")
     if radius_max is not None and radius > radius_max:
-        return None
-    # 2. near-100% inlier ratio on a non-trivial cloud = trivial fit
+        return _fail(f"radius {radius:.4f} > radius_max {radius_max}")
     if (max_inlier_ratio is not None
             and n_pts > 50
             and inlier_ratio > max_inlier_ratio):
-        return None
+        return _fail(f"inlier_ratio {inlier_ratio:.2f} > max {max_inlier_ratio}")
 
     # --- normalize axis ----------------------------------------------
     axis = np.asarray(axis, dtype=float)
     n = np.linalg.norm(axis)
     if n < 1e-9:
-        return None
+        return _fail("axis norm ~0")
     axis = axis / n
 
     # sign-normalize so the pose is consistent across parts
@@ -356,23 +743,21 @@ def fit_cylinder_pose(pts, thresh=0.01, max_iter=1000,
 
     # --- orthonormal frame with z = cylinder axis --------------------
     z_axis = axis
-    # pick a reference vector that is NOT nearly parallel to z_axis
     ref = np.array([0.0, 0.0, 1.0]) if abs(z_axis[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
     x_axis = np.cross(ref, z_axis)
     nx = np.linalg.norm(x_axis)
     if nx < 1e-6:
-        # fallback: z_axis was parallel to our first choice — try another
         ref = np.array([0.0, 1.0, 0.0])
         x_axis = np.cross(ref, z_axis)
         nx = np.linalg.norm(x_axis)
         if nx < 1e-6:
-            return None
+            return _fail("could not build orthonormal frame")
     x_axis = x_axis / nx
     y_axis = np.cross(z_axis, x_axis)
     rot = np.column_stack([x_axis, y_axis, z_axis])
     quat = R.from_matrix(rot).as_quat()
 
-    return dict(
+    pose = dict(
         position=axis_point,
         axis=axis,
         rotation=rot,
@@ -384,6 +769,7 @@ def fit_cylinder_pose(pts, thresh=0.01, max_iter=1000,
         centroid=centroid,
         ransac_center=center,
     )
+    return (pose, "ok") if return_reason else pose
 
 
 def process_ply(ply_path, eps=0.015, min_points=80, thresh=0.01,
@@ -409,18 +795,12 @@ def process_ply(ply_path, eps=0.015, min_points=80, thresh=0.01,
 
     for cid in cluster_ids:
         pts = pts_all[labels == cid]
-        pose = fit_cylinder_pose(pts, thresh=thresh)
+        pose, reason = fit_cylinder_pose(pts, thresh=thresh,
+                                         return_reason=True)
         if pose is None:
             if verbose:
-                # give a reason so tuning is less guesswork
-                reason = "unknown"
-                if len(pts) < 50:
-                    reason = "too few points"
-                elif len(pts) > 0:
-                    # cheap re-check for the degenerate case
-                    r_est = None  # not recomputed; message is best-effort
-                    reason = "rejected by sanity gate (radius / inlier ratio)"
-                print(f"  cluster {cid:2d} ({len(pts):5d} pts): fit FAILED ({reason})")
+                print(f"  cluster {cid:2d} ({len(pts):5d} pts): "
+                      f"fit FAILED ({reason})")
             continue
 
         if verbose:
@@ -468,9 +848,9 @@ def sweep_dbscan(ply_path, eps_list, mp_list, voxel=0.003):
     """
     Try combinations of eps/min_points. Returns a list of result dicts.
 
-    Applies the same preprocessing as cluster_cloud (voxel +
-    statistical outlier removal), so the eps/mp you pick here transfers
-    directly to process_ply(). Set voxel=0 to sweep the raw cloud.
+    Applies the same preprocessing as cluster_cloud (voxel + statistical
+    outlier removal), so the eps/mp you pick here transfers directly to
+    process_ply(). Set voxel=0 to sweep the raw cloud.
     """
     pcd = o3d.io.read_point_cloud(str(ply_path))
     if len(pcd.points) == 0:
@@ -509,37 +889,25 @@ def save_poses_to_csv(rows, csv_path, centers=None,
                       max_px_dist: Optional[float] = None,
                       verbose: bool = True):
     """
-    Write pose rows to CSV, attaching a YOLO pixel center to each row.
+    Write pose rows to CSV, attaching a YOLO pixel center to each row
+    by re-projecting the cluster's 3D centroid back to pixel space.
 
-    Matching is done by RE-PROJECTING each cluster's 3D centroid
-    (cx, cy, cz) back to pixel space with the camera intrinsics, then
-    snapping to the nearest YOLO center. This is robust to:
-      - top_k > 1 (multiple detections)
-      - one object producing multiple DBSCAN clusters
-      - RANSAC failing on some clusters (rows get dropped, but the
-        remaining rows still get the correct detection)
-
-    Each row gets:
-      det_idx      : index into the ``centers`` array that matched
-      det_px_dist  : pixel-space distance from re-projected centroid
-                     to that YOLO center (lower = better match)
-      center_u/_v  : the YOLO bbox center in pixels
-
-    If ``max_px_dist`` is set and the nearest YOLO center is farther
-    than that, the row's center_u/_v are left as None (no confident
-    match) but the row is still written.
-
-    Returns (df, csv_path_or_None).
+    If centers is None, the det_idx / det_px_dist / center_u / center_v
+    columns are not added at all.
     """
-    # 1. Initialize the new columns so they always exist.
-    for row in rows:
-        row["det_idx"] = None
-        row["det_px_dist"] = None
-        row["center_u"] = None
-        row["center_v"] = None
+    csv_path = Path(csv_path)
+    df = pd.DataFrame(rows)
+    if df.empty:
+        print("[csv] no rows — nothing written")
+        return df, None
 
-    # 2. Match each row's re-projected centroid to the nearest YOLO center.
     if centers is not None and len(centers) > 0:
+        for row in rows:
+            row["det_idx"] = None
+            row["det_px_dist"] = None
+            row["center_u"] = None
+            row["center_v"] = None
+
         centers_arr = np.asarray(centers, dtype=float).reshape(-1, 2)
         for row in rows:
             X, Y, Z = row.get("cx"), row.get("cy"), row.get("cz")
@@ -561,16 +929,10 @@ def save_poses_to_csv(rows, csv_path, centers=None,
                       f"detection {j} is {d[j]:.1f} px away "
                       f"(> max_px_dist={max_px_dist}); leaving center blank")
 
-    csv_path = Path(csv_path)
-    df = pd.DataFrame(rows)
-    if df.empty:
-        print("[csv] no rows — nothing written")
-        return df, None
-
-    # 3. Reorder so the pixel / detection columns appear near the front.
-    front_order = ["det_idx", "det_px_dist", "center_u", "center_v"]
-    other = [c for c in df.columns if c not in front_order]
-    df = df[front_order + other]
+        df = pd.DataFrame(rows)
+        front_order = ["det_idx", "det_px_dist", "center_u", "center_v"]
+        other = [c for c in df.columns if c not in front_order]
+        df = df[front_order + other]
 
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(csv_path, index=False)
@@ -580,7 +942,7 @@ def save_poses_to_csv(rows, csv_path, centers=None,
 
 
 # ============================================================
-# 9. Optional convenience: full pipeline end-to-end
+# 9. Full pipeline end-to-end
 # ============================================================
 def run_full_pipeline(base_dir, yolo_weights, sam_weights,
                       rgb_path=None, depth_path=None,
@@ -590,15 +952,23 @@ def run_full_pipeline(base_dir, yolo_weights, sam_weights,
                       do_sweep=False, save_overlay=True,
                       visualize=False,
                       max_px_dist: Optional[float] = 150.0,
-                      verbose: bool = True):
+                      verbose: bool = True,
+                      conf_threshold: Optional[float] = None,
+                      pick_by: Optional[str] = None,
+                      z_min: float = 0.05,
+                      z_max: float = 2.0,
+                      conf_weight: float = 0.25,
+                      center_weight: float = 0.25,
+                      depth_weight: float = 0.5,
+                      z_target: float = 0.4,
+                      z_tolerance: float = 0.5,
+                      show_detections: bool = False,
+                      detection_wait_ms: int = 1,
+                      det_save_path: Optional[str] = None):
     """
     Runs the entire pipeline and returns a summary dict.
-    Use individual functions instead if you need finer control.
 
-    max_px_dist defaults to 150 px: if a cluster's re-projected
-    centroid is farther than that from any YOLO center, its
-    center_u/center_v are left blank instead of being silently
-    attached to the wrong detection.
+    See process_frame for selection / visualization parameter docs.
     """
     base = Path(base_dir)
     rgb_path = Path(rgb_path) if rgb_path else base / "rgb_0000.png"
@@ -617,7 +987,17 @@ def run_full_pipeline(base_dir, yolo_weights, sam_weights,
 
     frame = process_frame(yolo, sam, image, depth, camera,
                           out_dir=base, name=name, top_k=top_k,
-                          verbose=verbose)
+                          z_min=z_min, z_max=z_max,
+                          verbose=verbose,
+                          conf_threshold=conf_threshold,
+                          pick_by=pick_by,
+                          conf_weight=conf_weight,
+                          center_weight=center_weight,
+                          depth_weight=depth_weight,
+                          z_target=z_target, z_tolerance=z_tolerance,
+                          show_detections=show_detections,
+                          detection_wait_ms=detection_wait_ms,
+                          det_save_path=det_save_path)
     ply_path = frame["ply_path"]
 
     if visualize:
@@ -651,4 +1031,8 @@ def run_full_pipeline(base_dir, yolo_weights, sam_weights,
         poses_df=df,
         poses_csv=csv_path,
         frame=frame,
+        z_min=z_min,
+        z_max=z_max,
+        conf_threshold=conf_threshold,
+        pick_by=pick_by,
     )
