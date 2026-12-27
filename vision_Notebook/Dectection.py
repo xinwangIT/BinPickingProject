@@ -39,7 +39,7 @@ class CameraIntrinsics:
 
 # Defaults measured for your L515 — override if you re-calibrate
 L515 = CameraIntrinsics(fx=1358.8, fy=1358.3, cx=971.5, cy=534.0)
-
+D345 = CameraIntrinsics(fx=911.9, fy=911.5, cx=649.9, cy=367.9)
 
 # ============================================================
 # 1. Model loading
