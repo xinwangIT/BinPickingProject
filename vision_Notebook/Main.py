@@ -7,11 +7,11 @@ import numpy as np
 import pandas as pd
 
 from Dectection import (
-    L515,
+    L515,D345,
     run_full_pipeline,
 )
 from file_correction import correct_fold
-from cap_l515 import capture
+from cap_d345 import capture
 from Convertion_cord import pixel_to_robot
 from Dobot_test import Robot, Gripper, get_part
 
@@ -19,7 +19,7 @@ from Dobot_test import Robot, Gripper, get_part
 # ------------------------------------------------------------
 # CONFIG (edit for your machine)
 # ------------------------------------------------------------
-base = Path("/Users/ITSum/Desktop/RealSenseD405/BinPickingProject/vision_Notebook/l515_callibration_25")
+base = Path("/Users/ITSum/Desktop/RealSenseD405/BinPickingProject/vision_Notebook/capture")
 
 model_dir    = base.parent / "runs/detect"
 yolo_weights = model_dir / "train2/weights/best.pt"
@@ -46,7 +46,7 @@ def run_pipeline():
         base_dir=base,
         yolo_weights=yolo_weights, sam_weights=sam_weights,
         rgb_path=rgb_path,
-        camera=L515, name="seg_pptc", top_k=TOP_K,
+        camera=D345, name="seg_pptc", top_k=TOP_K,
         eps=EPS, min_points=MIN_POINTS, ransac_thresh=RANSAC_THRESH,
         max_px_dist=MAX_PX_DIST,
         do_sweep=False, save_overlay=True, visualize=False,
@@ -82,6 +82,7 @@ def run_one_iteration(robot, gripper, iter_idx=0):
 
     center_u = df["center_u"].iloc[0]
     center_v = df["center_v"].iloc[0]
+
     z = df['cz'].iloc[0]
     base_z = (300 - (((z * 100) - 28) * 10))
     k = 1
@@ -90,40 +91,12 @@ def run_one_iteration(robot, gripper, iter_idx=0):
 
     x, y = pixel_to_robot(center_u, center_v)
 
-    # --- GRASP PLANNING MATH (original) ---
-    ax, ay, az = df['ax'].iloc[0], df['ay'].iloc[0], df['az'].iloc[0]
-    z_axis = np.array([ax, ay, az])
-
-    R00, R10, R20 = df['R00'].iloc[0], df['R10'].iloc[0], df['R20'].iloc[0]
-    x_axis = np.array([R00, R10, R20])
-
-    y_axis = np.cross(z_axis, x_axis)
-    y_norm = np.linalg.norm(y_axis)
-    if y_norm > 1e-6:
-        y_axis = y_axis / y_norm
-    else:
-        y_axis = np.array([0, 1, 0])
-
-    x_axis = np.cross(y_axis, z_axis)
-    x_axis = x_axis / np.linalg.norm(x_axis)
-
-    rot_matrix = np.column_stack((x_axis, y_axis, z_axis))
-
-    sy = np.sqrt(rot_matrix[0, 0]**2 + rot_matrix[1, 0]**2)
-    if sy > 1e-6:
-        rx = np.arctan2(rot_matrix[2, 1], rot_matrix[2, 2])
-        ry = np.arctan2(-rot_matrix[2, 0], sy)
-        rz = np.arctan2(rot_matrix[1, 0], rot_matrix[0, 0])
-    else:
-        rx = np.arctan2(-rot_matrix[1, 2], rot_matrix[1, 1])
-        ry = np.arctan2(-rot_matrix[2, 0], sy)
-        rz = 0
-
-    rx_deg, ry_deg, rz_deg = np.degrees([rx, ry, rz])
+    # fixed top-down orientation
+    rx_deg, ry_deg, rz_deg = -177.1188, 0, 0
 
     print(f"Target: X={x}, Y={y}, Z={final_z}, Rx={rx_deg:.1f}, Ry={ry_deg:.1f}, Rz={rz_deg:.1f}")
 
-    get_part(robot, gripper, x, y, final_z, -177.1188, 0, rz_deg)
+    get_part(robot, gripper, x, y, final_z, rx_deg, ry_deg, rz_deg)
     return True
 
 
